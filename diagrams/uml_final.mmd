@@ -1,0 +1,106 @@
+classDiagram
+    %% ── Enumeration ──────────────────────────────────────────────────────────
+    class Priority {
+        <<enumeration>>
+        LOW
+        MEDIUM
+        HIGH
+    }
+
+    %% ── Core data classes ────────────────────────────────────────────────────
+    class Task {
+        +str name
+        +str category
+        +int duration_minutes
+        +Priority priority
+        +bool recurring
+        +Optional~str~ frequency
+        +bool completed
+        +Optional~str~ pinned_start_time
+        +Optional~str~ due_date
+        +mark_complete() None
+        +mark_incomplete() None
+        +next_occurrence(from_date str) Task
+    }
+
+    class ScheduledTask {
+        +Task task
+        +str start_time
+        +str end_time
+        +str pet_name
+        +get_summary() str
+    }
+
+    class Pet {
+        +str name
+        +str species
+        +str breed
+        +int age
+        +List~Task~ tasks
+        +add_task(task Task) None
+        +remove_task(task_name str) None
+        +get_tasks_by_priority() List~Task~
+    }
+
+    class Owner {
+        +str name
+        +List~Pet~ pets
+        +add_pet(pet Pet) None
+        +remove_pet(pet_name str) None
+        +get_pet(pet_name str) Optional~Pet~
+        +get_all_tasks() List~Tuple~
+    }
+
+    class Constraint {
+        +str start_time
+        +str end_time
+        +List~Tuple~ blocked_times
+        +compute_available_minutes() int
+        +is_time_available(start str, duration int) bool
+        -_to_minutes(time_str str) int
+    }
+
+    %% ── Scheduler ────────────────────────────────────────────────────────────
+    class DailyPlanner {
+        +str date
+        +Owner owner
+        +Constraint constraints
+        +List~ScheduledTask~ scheduled_tasks
+        +sort_by_priority(tasks List~Task~) List~Task~
+        +sort_by_time(tasks List~Task~) List~Task~
+        +filter_tasks(completed bool, pet_name str) List~Task~
+        +filter_by_time(tasks List~Task~) List~Task~
+        +generate_plan() List~ScheduledTask~
+        +complete_task(pet Pet, task Task) Optional~Task~
+        +display_plan() str
+        -_find_next_free_slot(from_minute int, duration int, occupied List, window_end int) Optional~int~
+        -_detect_conflicts() None
+        -_to_minutes(time_str str) int
+        -_to_time_str(minutes int) str
+    }
+
+    %% ── AI layer ─────────────────────────────────────────────────────────────
+    class AIAssistant {
+        +str model
+        +Optional~DailyPlanner~ planner
+        +explain_plan(plan List~ScheduledTask~) str
+        +suggest_tasks(pet Pet) List~Task~
+        +generate_and_explain(owner Owner, constraints Constraint, date str) str
+    }
+
+    %% ── Relationships ────────────────────────────────────────────────────────
+
+    %% Ownership / composition
+    Owner "1" *-- "0..*" Pet : has
+    Pet "1" *-- "0..*" Task : has
+    DailyPlanner "1" *-- "0..*" ScheduledTask : produces
+
+    %% Associations
+    DailyPlanner "1" --> "1" Owner : references
+    DailyPlanner "1" --> "1" Constraint : uses
+    ScheduledTask "1" --> "1" Task : wraps
+    Task --> Priority : typed by
+    AIAssistant "1" --> "0..1" DailyPlanner : optional ref
+
+    %% Self-referential: next_occurrence() clones Task into a new Task
+    Task ..> Task : next_occurrence() creates
