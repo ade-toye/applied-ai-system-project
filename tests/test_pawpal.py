@@ -1,6 +1,7 @@
 import warnings
 from pawpal_system import (
-    Task, Pet, Owner, Priority, Constraint, DailyPlanner, ScheduledTask
+    Task, Pet, Owner, Priority, Constraint, DailyPlanner, ScheduledTask,
+    build_knowledge_chunks, retrieve_relevant_chunks,
 )
 
 
@@ -98,3 +99,34 @@ def test_detect_conflicts_warns_on_same_start_time():
 
     conflict_warnings = [w for w in caught if "conflict" in str(w.message).lower()]
     assert conflict_warnings, "Expected a scheduling conflict warning for overlapping pinned tasks"
+
+
+# --- RAG retrieval ---
+
+def test_retrieve_relevant_chunks_prioritizes_keyword_matches():
+    """A question naming a specific pet should surface that pet's chunks first."""
+    owner = Owner(name="Dana")
+    mochi = Pet(name="Mochi", species="cat", breed="Siamese", age=4)
+    mochi.add_task(Task(name="Feeding", category="feeding", duration_minutes=10, priority=Priority.HIGH))
+    rex = Pet(name="Rex", species="dog", breed="Lab", age=2)
+    rex.add_task(Task(name="Walk", category="exercise", duration_minutes=30, priority=Priority.HIGH))
+    owner.add_pet(mochi)
+    owner.add_pet(rex)
+
+    chunks = build_knowledge_chunks(owner)
+    relevant = retrieve_relevant_chunks("What tasks does Mochi have?", chunks)
+
+    assert any("Mochi" in chunk for chunk in relevant)
+    assert relevant[0].count("Mochi") >= 1, "Top-ranked chunk should mention the pet named in the question"
+
+
+def test_retrieve_relevant_chunks_falls_back_to_all_when_no_overlap():
+    """A question with no keyword overlap should still return context, not an empty list."""
+    owner = Owner(name="Dana")
+    pet = Pet(name="Mochi", species="cat", breed="Siamese", age=4)
+    owner.add_pet(pet)
+
+    chunks = build_knowledge_chunks(owner)
+    relevant = retrieve_relevant_chunks("zzz qqq nonsense", chunks)
+
+    assert relevant, "Expected a fallback to full context when no keywords overlap"
