@@ -2,6 +2,12 @@ from pawpal_system import Owner, Pet, Task, Constraint, DailyPlanner, Priority
 from datetime import date, datetime
 import warnings
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass  # python-dotenv is an optional convenience — GEMINI_API_KEY can still be set via a real env var
+
 
 # ── Input helpers ──────────────────────────────────────────────────────────────
 
