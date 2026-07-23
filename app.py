@@ -3,11 +3,19 @@ import streamlit as st
 from datetime import date, datetime
 from pawpal_system import Owner, Pet, Task, Constraint, DailyPlanner, AIAssistant, Priority
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass  # python-dotenv is an optional convenience — GEMINI_API_KEY can still be set via a real env var
+
+AI_MODEL = "gemini-flash-latest"
+
 st.set_page_config(page_title="PawPal+", page_icon="🐾", layout="centered")
 st.title("🐾 PawPal+")
 
 # ── Session state init ──────────────────────────────────────────────────────
-for key, default in [("owner", None), ("plan", None), ("planner", None), ("schedule_warnings", [])]:
+for key, default in [("owner", None), ("plan", None), ("planner", None), ("schedule_warnings", []), ("qa_history", [])]:
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -29,9 +37,11 @@ if st.button("Save owner & pet"):
     pet   = Pet(name=pet_name, species=species, breed=breed, age=int(age))
     owner = Owner(name=owner_name)
     owner.add_pet(pet)
-    st.session_state.owner            = owner
-    st.session_state.plan             = None
+    st.session_state.owner             = owner
+    st.session_state.plan              = None
+    st.session_state.planner           = None
     st.session_state.schedule_warnings = []
+    st.session_state.qa_history        = []
     st.success(f"Saved! {owner_name} owns {pet_name} the {species}.")
 
 st.divider()
@@ -185,8 +195,54 @@ else:
         ])
 
         if st.button("Explain this plan with AI"):
-            ai          = AIAssistant(model="claude-sonnet-4-6")
+            ai          = AIAssistant(model=AI_MODEL)
             explanation = ai.explain_plan(plan)
             st.markdown(explanation)
+            used_gemini = getattr(ai, "last_call_used_gemini", None)
+            if used_gemini is False:
+                st.caption("📴 Offline mode — no GEMINI_API_KEY configured, showing a template-based explanation.")
+            elif used_gemini is True:
+                st.caption("🔑 Answered live by Gemini.")
     elif plan is not None:
         st.warning("No tasks could be scheduled. Try adding tasks or expanding the available window.")
+
+st.divider()
+
+# ── 4. Ask AI ────────────────────────────────────────────────────────────────
+st.subheader("Ask AI about your plan")
+
+if st.session_state.owner is None:
+    st.info("Set up an owner and pet above first.")
+else:
+    question = st.text_input(
+        "Ask anything about your pets, tasks, or schedule",
+        placeholder="e.g. Why is Mochi's walk scheduled before feeding?",
+        key="rag_question",
+    )
+    if st.button("Ask AI"):
+        if not question.strip():
+            st.warning("Type a question above before clicking Ask AI.")
+        else:
+            ai       = AIAssistant(model=AI_MODEL)
+            answer   = ai.answer_question(question, st.session_state.owner, st.session_state.planner)
+            st.session_state.qa_history.append((
+                question,
+                answer,
+                getattr(ai, "last_call_used_gemini", None),
+                getattr(ai, "last_confidence", None),
+            ))
+
+    for asked, answered, used_gemini, confidence in reversed(st.session_state.qa_history):
+        with st.chat_message("user"):
+            st.markdown(asked)
+        with st.chat_message("assistant"):
+            st.markdown(answered)
+            caption_parts = []
+            if used_gemini is False:
+                caption_parts.append("📴 Offline mode")
+            elif used_gemini is True:
+                caption_parts.append("🔑 Answered live by Gemini")
+            if confidence is not None:
+                caption_parts.append(f"retrieval confidence: {confidence:.2f}")
+            if caption_parts:
+                st.caption(" · ".join(caption_parts))
