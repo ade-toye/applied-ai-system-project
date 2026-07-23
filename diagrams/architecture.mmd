@@ -1,0 +1,38 @@
+flowchart TD
+    subgraph Clients["Entry Points"]
+        CLI["main.py<br/>CLI interface"]
+        UI["app.py<br/>Streamlit UI"]
+    end
+
+    subgraph Core["pawpal_system.py — Domain Layer"]
+        Owner["Owner"]
+        Pet["Pet"]
+        Task["Task"]
+        Constraint["Constraint"]
+        Planner["DailyPlanner"]
+        Scheduled["ScheduledTask"]
+    end
+
+    subgraph AI["AI Layer"]
+        Assistant["AIAssistant"]
+    end
+
+    Gemini["Google Gemini API<br/>(gemini-flash-latest)"]
+
+    CLI --> Owner
+    UI --> Owner
+
+    Owner -- "owns" --> Pet
+    Pet -- "has" --> Task
+
+    CLI --> Planner
+    UI --> Planner
+    Planner --> Owner
+    Planner --> Constraint
+    Planner -- "generate_plan()" --> Scheduled
+
+    CLI --> Assistant
+    UI -- "Explain / Ask AI buttons" --> Assistant
+    Assistant -- "explain_plan() / answer_question()" --> Gemini
+    Gemini -- "generated text" --> Assistant
+    Assistant -. "optional plan context" .-> Planner

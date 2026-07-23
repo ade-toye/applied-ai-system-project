@@ -1,0 +1,54 @@
+flowchart TD
+    User["👤 Owner (user)<br/>enters pets/tasks, asks a question"]
+
+    subgraph Input["INPUT"]
+        UI["Streamlit UI (app.py)<br/>Owner/Pet/Task forms + 'Ask AI' box"]
+        Domain["Domain layer (pawpal_system.py)<br/>Owner · Pet · Task · DailyPlanner"]
+    end
+
+    subgraph Retriever["PROCESS — Retriever (2 data sources)"]
+        Chunks["build_knowledge_chunks()<br/>personal data: current pets/tasks/schedule"]
+        RefDocs["load_reference_chunks()<br/>reference data: knowledge_base/*.md<br/>(dogs, cats, general pet care)"]
+        Rank["retrieve_relevant_chunks()<br/>merges both pools, keyword-overlap scoring"]
+        Conf["compute_retrieval_confidence()<br/>0.0-1.0 grounding score"]
+    end
+
+    subgraph Agent["PROCESS — Agent (AIAssistant)"]
+        Style["PAWPAL_VOICE_EXAMPLES<br/>few-shot style specialization"]
+        Guard{"_call_gemini()<br/>guardrail: try/except"}
+        Gemini["Gemini API<br/>(gemini-flash-latest)"]
+        Offline["Offline fallback<br/>explain_plan_offline() /<br/>compose_answer_offline()"]
+    end
+
+    subgraph Output["OUTPUT"]
+        Answer["Answer rendered in UI<br/>+ 🔑/📴 mode caption<br/>+ retrieval confidence score"]
+        Log["pawpal.log<br/>every retrieval + call attempt logged"]
+    end
+
+    subgraph Eval["EVALUATION — where humans & tests check the AI"]
+        AutoTest["Automated tests<br/>tests/test_rag_reliability.py<br/>15 passed, 1 xfailed"]
+        EvalScript["evaluate.py (stretch feature)<br/>6 predefined Qs, pass/fail + confidence<br/>6/6 live Gemini · 5/6 offline"]
+        HumanEval["Human evaluation table<br/>model_card.md — 6 scenarios, 4/6 passed<br/>(you/peer judge real answers)"]
+        Reviewer["👤 Developer review<br/>reads pawpal.log + xfail + eval results"]
+    end
+
+    User --> UI --> Domain --> Chunks
+    RefDocs --> Rank
+    Chunks --> Rank --> Conf --> Style --> Guard
+    Guard -- "success" --> Gemini --> Answer
+    Guard -- "failure (no key / invalid key /<br/>network / rate limit)" --> Offline --> Answer
+    Conf -.-> Answer
+    Guard -.-> Log
+    Rank -.-> Log
+
+    Log -.-> Reviewer
+    Answer -.-> HumanEval
+    Chunks -.-> AutoTest
+    Rank -.-> AutoTest
+    Offline -.-> AutoTest
+    Guard -.-> EvalScript
+    AutoTest --> Reviewer
+    EvalScript --> Reviewer
+    HumanEval --> Reviewer
+    Reviewer -. "fixes / prompt changes /<br/>new test cases" .-> Retriever
+    Reviewer -. "fixes / prompt changes /<br/>new test cases" .-> Agent
