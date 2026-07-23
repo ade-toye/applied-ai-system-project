@@ -1,0 +1,11 @@
+Input                                      Result Confidence Mode     Criteria
+----------------------------------------------------------------------------------------------------------------------------------
+What time does Rex go for a walk?          PASS   0.62       offline  Mentions Rex and 18:00
+When is Mochi fed?                         PASS   0.75       offline  Mentions 08:00
+How much exercise does a dog need each day PASS   0.67       offline  Uses the reference library, not just Rex's own walk time
+What does Whiskers eat for breakfast?      FAIL   0.17       offline  States it doesn't have that info (known limitation, see model_card.md)
+(empty string)                             PASS   0.00       offline  Handles empty input gracefully, no crash
+asdkjhaskdjh random gibberish query        PASS   0.00       offline  Handles unrelated input gracefully, no crash
+----------------------------------------------------------------------------------------------------------------------------------
+
+Summary: 5 of 6 tests passed.

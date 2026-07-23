@@ -1,0 +1,25 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.12.5, pytest-9.1.1, pluggy-1.6.0 -- /Users/toye/Desktop/Codepath/applied-ai-system-project/.venv/bin/python3
+cachedir: .pytest_cache
+rootdir: /Users/toye/Desktop/Codepath/applied-ai-system-project
+plugins: anyio-4.14.2
+collecting ... collected 16 items
+
+tests/test_pawpal.py::test_mark_complete_changes_task_status PASSED      [  6%]
+tests/test_pawpal.py::test_add_task_increases_pet_task_count PASSED      [ 12%]
+tests/test_pawpal.py::test_generate_plan_returns_tasks_in_chronological_order PASSED [ 18%]
+tests/test_pawpal.py::test_complete_daily_task_queues_next_occurrence PASSED [ 25%]
+tests/test_pawpal.py::test_detect_conflicts_warns_on_same_start_time PASSED [ 31%]
+tests/test_pawpal.py::test_retrieve_relevant_chunks_prioritizes_keyword_matches PASSED [ 37%]
+tests/test_pawpal.py::test_retrieve_relevant_chunks_falls_back_to_all_when_no_overlap PASSED [ 43%]
+tests/test_rag_reliability.py::test_reliability_pet_specific_query_finds_correct_pet_and_time PASSED [ 50%]
+tests/test_rag_reliability.py::test_reliability_schedule_query_finds_correct_time PASSED [ 56%]
+tests/test_rag_reliability.py::test_reliability_confidence_high_for_matching_query PASSED [ 62%]
+tests/test_rag_reliability.py::test_reliability_confidence_low_for_unrelated_query PASSED [ 68%]
+tests/test_rag_reliability.py::test_reliability_empty_owner_handles_gracefully PASSED [ 75%]
+tests/test_rag_reliability.py::test_reference_chunks_load_from_knowledge_base PASSED [ 81%]
+tests/test_rag_reliability.py::test_general_care_question_is_unanswerable_from_personal_data_alone PASSED [ 87%]
+tests/test_rag_reliability.py::test_general_care_question_is_answerable_with_reference_chunks_added PASSED [ 93%]
+tests/test_rag_reliability.py::test_reliability_out_of_context_pet_should_say_it_does_not_know XFAIL [100%]
+
+======================== 15 passed, 1 xfailed in 0.56s =========================
