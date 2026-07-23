@@ -3,9 +3,19 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
-import anthropic
+from google import genai
 import json
+import logging
+import os
+import re
 import warnings
+
+logger = logging.getLogger("pawpal")
+if not logger.handlers:
+    logger.setLevel(logging.INFO)
+    _file_handler = logging.FileHandler("pawpal.log")
+    _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(_file_handler)
 
 
 class Priority(Enum):
@@ -382,36 +392,243 @@ class DailyPlanner:
         return "\n".join(lines)
 
 
+def build_knowledge_chunks(owner: Owner, planner: Optional[DailyPlanner] = None) -> List[str]:
+    """Turn the owner's current pets, tasks, and (if any) schedule into short text chunks.
+
+    Each chunk is a self-contained sentence describing one fact, so it can be
+    scored and retrieved independently by retrieve_relevant_chunks().
+    """
+    chunks = [f"Owner {owner.name} has {len(owner.pets)} pet(s)."]
+
+    for pet in owner.pets:
+        chunks.append(f"{pet.name} is a {pet.age}-year-old {pet.breed} {pet.species}.")
+        for task in pet.tasks:
+            status = "completed" if task.completed else "not completed"
+            pin = f", pinned to start at {task.pinned_start_time}" if task.pinned_start_time else ""
+            rec = f", recurring {task.frequency}" if task.recurring else ""
+            chunks.append(
+                f"{pet.name}'s task '{task.name}' is a {task.category} task lasting "
+                f"{task.duration_minutes} minutes with {task.priority.value} priority{pin}{rec}. "
+                f"It is currently {status}."
+            )
+
+    if planner is not None:
+        available = planner.constraints.compute_available_minutes()
+        chunks.append(
+            f"The schedule for {planner.date} runs from {planner.constraints.start_time} "
+            f"to {planner.constraints.end_time}, with {available} minutes available."
+        )
+        for block_start, block_end in planner.constraints.blocked_times:
+            chunks.append(f"{block_start} to {block_end} is blocked off and unavailable.")
+        for scheduled in planner.scheduled_tasks:
+            chunks.append(f"Scheduled for {scheduled.pet_name}: {scheduled.get_summary()}.")
+
+    return chunks
+
+
+REFERENCE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "knowledge_base")
+
+
+def load_reference_chunks(reference_dir: str = REFERENCE_DIR) -> List[str]:
+    """Load and chunk general pet-care reference documents — a second, static
+    data source alongside the owner's own live pet/task/schedule data.
+
+    Each .md file in reference_dir is split into paragraph-sized chunks and
+    tagged with its source filename, so retrieve_relevant_chunks() can score
+    and surface them exactly like personal-data chunks. This is what lets
+    the RAG system answer general care questions (e.g. "how much exercise
+    does a dog need?") that aren't answerable from the owner's own schedule
+    at all. Missing/empty directory just yields no reference chunks rather
+    than raising, so the app still works fine with personal data alone.
+    """
+    chunks: List[str] = []
+    if not os.path.isdir(reference_dir):
+        return chunks
+    for filename in sorted(os.listdir(reference_dir)):
+        if not filename.endswith(".md"):
+            continue
+        path = os.path.join(reference_dir, filename)
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+        for paragraph in text.split("\n\n"):
+            paragraph = paragraph.strip()
+            if paragraph and not paragraph.startswith("#"):
+                chunks.append(f"[Reference: {filename}] {paragraph}")
+    logger.info("load_reference_chunks: loaded %d chunk(s) from %s", len(chunks), reference_dir)
+    return chunks
+
+
+def retrieve_relevant_chunks(query: str, chunks: List[str], top_k: int = 10) -> List[str]:
+    """Return the chunks most relevant to query, ranked by keyword overlap.
+
+    A lightweight bag-of-words match is enough at this scale (a handful of pets
+    and tasks) — it avoids pulling in an embeddings dependency while still
+    grounding the AI's answer in only the relevant slice of the owner's data.
+    Falls back to the top_k most-recent chunks when nothing overlaps, so a
+    question phrased with different wording still gets some context rather
+    than none — schedule/blocked-time chunks are kept in this fallback since
+    they're usually what a vaguely-worded question is actually about.
+    """
+    query_words = set(re.findall(r"\w+", query.lower()))
+    scored = [(chunk, len(query_words & set(re.findall(r"\w+", chunk.lower())))) for chunk in chunks]
+    scored.sort(key=lambda pair: pair[1], reverse=True)
+
+    if not any(score > 0 for _, score in scored):
+        selected = chunks[-top_k:]
+        logger.info("retrieve_relevant_chunks: no keyword overlap for %r — using most-recent %d/%d chunks",
+                    query, len(selected), len(chunks))
+        return selected
+
+    selected = [chunk for chunk, score in scored if score > 0][:top_k]
+    logger.info("retrieve_relevant_chunks: query=%r matched %d/%d chunks", query, len(selected), len(chunks))
+    return selected
+
+
+def compute_retrieval_confidence(query: str, relevant_chunks: List[str]) -> float:
+    """Return a 0.0-1.0 confidence score for how well the retrieved chunks ground the query.
+
+    Defined as the fraction of the query's keywords that actually appear
+    somewhere in the retrieved chunks. This directly measures the same
+    signal retrieve_relevant_chunks() ranks on, so it's an honest reflection
+    of retrieval quality rather than a fabricated number — a low score means
+    the answer is likely built from the "no overlap" fallback rather than
+    chunks that actually matched the question.
+    """
+    query_words = set(re.findall(r"\w+", query.lower()))
+    if not query_words:
+        return 0.0
+    covered = set()
+    for chunk in relevant_chunks:
+        covered |= query_words & set(re.findall(r"\w+", chunk.lower()))
+    return round(len(covered) / len(query_words), 2)
+
+
+def explain_plan_offline(plan: List[ScheduledTask]) -> str:
+    """Compose a plain-English plan explanation without calling any AI model.
+
+    Used as a guardrail fallback when the live Gemini call is unavailable or
+    fails, so the app stays usable — it narrates the schedule and the
+    scheduling rules directly instead of asking an LLM to phrase it.
+    """
+    lines = ["Here's today's plan, in order:"]
+    for scheduled in plan:
+        lines.append(
+            f"- At {scheduled.start_time}, {scheduled.pet_name} has '{scheduled.task.name}' "
+            f"({scheduled.task.duration_minutes} min, {scheduled.task.priority.value} priority)."
+        )
+    lines.append(
+        "Tasks pinned to an exact time keep that slot no matter what. Everything else is "
+        "filled into the remaining free time in order of priority, so high-priority tasks "
+        "get placed before medium- or low-priority ones whenever they're competing for the same slot."
+    )
+    return "\n".join(lines)
+
+
+def compose_answer_offline(query: str, relevant_chunks: List[str]) -> str:
+    """Synthesize a plain-English answer from retrieved context, with no AI model call.
+
+    This is the guardrail fallback for AIAssistant.answer_question() when the
+    live Gemini call is unavailable or fails. It's still genuine
+    retrieval-augmented generation, just with template-based generation
+    instead of an LLM: the question's intent (why/when/what) picks the
+    framing, and only the retrieved chunks — not the full knowledge base —
+    are woven into the answer.
+    """
+    if not relevant_chunks:
+        return (
+            "I don't have any pet or task information to answer that yet — "
+            "add a pet and some tasks above, then ask again."
+        )
+    query_lower = query.lower()
+    has_reference = any(chunk.startswith("[Reference:") for chunk in relevant_chunks)
+    if any(word in query_lower for word in ("why", "reason", "order", "before", "after")):
+        lead = "Here's what your current data shows about that:"
+    elif any(word in query_lower for word in ("when", "time", "schedule")):
+        lead = "Here's the timing information from your current data:"
+    elif has_reference:
+        lead = "Here's what I found in your data and general pet-care reference notes:"
+    else:
+        lead = "Here's what I found in your current pets, tasks, and schedule:"
+
+    # Strip the "[Reference: file.md]" tag for readability in the final answer —
+    # it's only there so retrieval/logging can tell the two data sources apart.
+    cleaned = [re.sub(r"^\[Reference: [^\]]+\]\s*", "", chunk) for chunk in relevant_chunks]
+    facts = " ".join(chunk if chunk.endswith(".") else f"{chunk}." for chunk in cleaned)
+    return f"{lead} {facts}"
+
+
+# Few-shot style specialization for AIAssistant.answer_question()'s live-Gemini path.
+# This is prompt-based specialization (few-shot examples), not weight-level
+# fine-tuning — there's no training data or model weights involved, just a
+# consistent "PawPal voice" demonstrated through examples so Gemini imitates
+# the pattern: name the pet, answer directly in 2-3 short sentences, always
+# end with one short encouraging line. See README.md for a before/after.
+PAWPAL_VOICE_EXAMPLES = """Match this exact style in your answer: always say the pet's name, answer in 2-3 short sentences, and always end with one short encouraging line.
+
+Example 1
+Q: When does Bugsy eat breakfast?
+A: Bugsy's breakfast is set for 8:00 AM, right on schedule! That's a solid, consistent start to the day. You're doing a great job keeping this routine steady.
+
+Example 2
+Q: Is Luna's walk long enough?
+A: Luna's walk is scheduled for 20 minutes, which is a reasonable daily minimum for a dog her size. A bit more on high-energy days wouldn't hurt, but this is a solid baseline. Keep up the consistency — it really adds up over time!
+"""
+
+
 @dataclass
 class AIAssistant:
     model: str
     planner: Optional[DailyPlanner] = None
+    last_call_used_gemini: Optional[bool] = None
+    last_confidence: Optional[float] = None
+
+    def _call_gemini(self, prompt: str) -> Optional[str]:
+        """Call Gemini with prompt, returning its reply, or None if the call isn't possible.
+
+        This is the one guardrail every AI-backed method routes through: it
+        never lets an auth/network/rate-limit failure crash the caller.
+        Any exception (missing/invalid credentials, network error, rate
+        limit, malformed response) is logged and turned into a None return,
+        so callers can fall back to an offline template instead of raising
+        into the Streamlit UI.
+        """
+        try:
+            client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+            response = client.models.generate_content(model=self.model, contents=prompt)
+            logger.info("Gemini call succeeded (model=%s, prompt_chars=%d)", self.model, len(prompt))
+            self.last_call_used_gemini = True
+            return response.text
+        except Exception as e:
+            logger.warning("Gemini call failed (%s: %s) — falling back to offline mode.", type(e).__name__, e)
+            self.last_call_used_gemini = False
+            return None
 
     def explain_plan(self, plan: List[ScheduledTask]) -> str:
-        """Ask Claude to explain the schedule in a friendly, readable way."""
+        """Explain the schedule in a friendly, readable way.
+
+        Tries Gemini first; falls back to a free, template-based explanation
+        built from the plan itself if the call is unavailable or fails.
+        """
         if not plan:
             return "No tasks were scheduled today — try adding more tasks or expanding available time."
         plan_text = "\n".join(st.get_summary() for st in plan)
-        client = anthropic.Anthropic()
-        message = client.messages.create(
-            model=self.model,
-            max_tokens=512,
-            messages=[
-                {
-                    "role": "user",
-                    "content": (
-                        "You are a friendly pet care assistant. Explain this daily pet care schedule "
-                        "in a warm, helpful tone. Briefly note why the order of tasks makes sense:\n\n"
-                        f"{plan_text}"
-                    ),
-                }
-            ],
+        prompt = (
+            "You are a friendly pet care assistant. Explain this daily pet care schedule "
+            "in a warm, helpful tone. Briefly note why the order of tasks makes sense:\n\n"
+            f"{plan_text}"
         )
-        return message.content[0].text
+        response = self._call_gemini(prompt)
+        if response is not None:
+            return response
+        logger.info("explain_plan: using offline fallback")
+        return explain_plan_offline(plan)
 
     def suggest_tasks(self, pet: Pet) -> List[Task]:
-        """Ask Claude to suggest care tasks for the given pet and return them as Task objects."""
-        client = anthropic.Anthropic()
+        """Ask Gemini to suggest care tasks for the given pet and return them as Task objects.
+
+        Returns an empty list (rather than raising) if the AI call is
+        unavailable/fails, or if its response isn't valid, parseable JSON.
+        """
         prompt = (
             f"Suggest 3-5 daily care tasks for a {pet.age}-year-old {pet.breed} {pet.species} named {pet.name}. "
             "Return ONLY a valid JSON array. Each object must have: "
@@ -420,13 +637,12 @@ class AIAssistant:
             'Example: [{"name":"Morning walk","category":"exercise","duration_minutes":30,'
             '"priority":"high","recurring":true,"frequency":"daily"}]'
         )
-        message = client.messages.create(
-            model=self.model,
-            max_tokens=512,
-            messages=[{"role": "user", "content": prompt}],
-        )
+        response = self._call_gemini(prompt)
+        if response is None:
+            logger.info("suggest_tasks: no AI response available — returning no suggestions")
+            return []
         try:
-            tasks_data = json.loads(message.content[0].text)
+            tasks_data = json.loads(response)
             return [
                 Task(
                     name=t["name"],
@@ -438,8 +654,52 @@ class AIAssistant:
                 )
                 for t in tasks_data
             ]
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError) as e:
+            logger.warning("suggest_tasks: could not parse AI response as task JSON (%s)", e)
             return []
+
+    def answer_question(
+        self,
+        query: str,
+        owner: Owner,
+        planner: Optional[DailyPlanner] = None,
+    ) -> str:
+        """Answer a free-form question about the owner's pets/tasks/schedule (RAG).
+
+        This is the retrieval-augmented step, drawing from two data sources:
+        build_knowledge_chunks() turns the owner's current pets/tasks/schedule
+        into short facts (personal data), and load_reference_chunks() loads
+        general pet-care reference documents from knowledge_base/ (static
+        reference data). Both pools are merged before retrieve_relevant_chunks()
+        narrows them down to just the facts relevant to this question — so a
+        question about the owner's own schedule and a general care question
+        ("how much exercise does a dog need?") both get grounded answers, from
+        whichever source actually has the relevant facts. Only those retrieved
+        facts — not the raw objects, not a generic prompt — are handed to
+        Gemini to generate the answer from. If Gemini is unavailable,
+        compose_answer_offline() performs the same retrieval-grounded
+        synthesis without a model call.
+        """
+        chunks = build_knowledge_chunks(owner, planner) + load_reference_chunks()
+        relevant = retrieve_relevant_chunks(query, chunks)
+        self.last_confidence = compute_retrieval_confidence(query, relevant)
+        logger.info("answer_question: query=%r confidence=%.2f", query, self.last_confidence)
+        context = "\n".join(f"- {chunk}" for chunk in relevant)
+        prompt = (
+            "You are a friendly pet care assistant. Answer the owner's question "
+            "using only the context below, which may include facts about their "
+            "own pets/tasks/schedule and general pet-care reference material. "
+            "If the context doesn't contain enough information to answer, say "
+            "so honestly instead of guessing.\n\n"
+            f"{PAWPAL_VOICE_EXAMPLES}\n"
+            f"Context:\n{context}\n\n"
+            f"Question: {query}"
+        )
+        response = self._call_gemini(prompt)
+        if response is not None:
+            return response
+        logger.info("answer_question: using offline fallback")
+        return compose_answer_offline(query, relevant)
 
     def generate_and_explain(
         self,
@@ -447,7 +707,7 @@ class AIAssistant:
         constraints: Constraint,
         date: Optional[str] = None,
     ) -> str:
-        """Generate today's schedule for the owner and return Claude's explanation of it."""
+        """Generate today's schedule for the owner and return Gemini's explanation of it."""
         plan_date = date or datetime.today().strftime("%Y-%m-%d")
         self.planner = DailyPlanner(
             date=plan_date,
